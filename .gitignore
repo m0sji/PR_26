@@ -426,3 +426,9 @@ FodyWeavers.xsd
 
 # Official VS Code C# Dev Kit Extension exclusion
 #*.lscache
+
+# Local editor/assistant settings
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+*.local.json

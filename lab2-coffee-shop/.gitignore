@@ -1,0 +1,8 @@
+server/stock.json
+server/stock.json.tmp*
+*.class
+__pycache__/
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+*.local.json
