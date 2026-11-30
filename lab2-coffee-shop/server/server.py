@@ -391,7 +391,11 @@ def main():
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             conn = Connection(sock, addr)
             log(conn.peer, "connected")
-            threading.Thread(target=serve_connection, args=(shop, conn), daemon=True).start()
+            try:
+                threading.Thread(target=serve_connection, args=(shop, conn), daemon=True).start()
+            except RuntimeError as exc:
+                log(conn.peer, f"cannot start thread, closing: {exc}")
+                sock.close()
     except KeyboardInterrupt:
         log("server", "shutting down")
     finally:
