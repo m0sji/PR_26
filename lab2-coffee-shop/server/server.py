@@ -111,6 +111,27 @@ class Shop:
             conn.orders[order.id] = order
             return order, None, None
 
+    def cancel_order(self, order):
+        # The state check under the lock makes sure the stock is returned exactly once,
+        # even if the worker finishes the order at the same moment.
+        with self.lock:
+            if order.state not in (WAITING, PREPARING):
+                return False
+            was = order.state
+            order.state = CANCELLED
+            for product, qty in order.items.items():
+                self.stock[product] += qty
+            order.conn.orders.pop(order.id, None)
+        order.cancel_event.set()
+        log(order.conn.peer, f"order {order.id} cancelled while {was.lower()}, returned {order.items}")
+        return True
+
+    def cancel_orders(self, conn):
+        with self.lock:
+            orders = list(conn.orders.values())
+        for order in orders:
+            self.cancel_order(order)
+
     def enqueue(self, order):
         self.orders.put(order)
 
@@ -214,6 +235,7 @@ def serve_connection(shop, conn):
         log(conn.peer, f"unexpected error: {exc!r}")
     finally:
         conn.mark_dead()
+        shop.cancel_orders(conn)
         try:
             conn.sock.close()
         except OSError:
@@ -254,7 +276,12 @@ def main():
                 sock, addr = listener.accept()
             except socket.timeout:
                 continue
+            except OSError as exc:
+                log("server", f"accept failed: {exc}")
+                continue
             sock.settimeout(None)
+            # Keepalive lets the OS notice a peer that vanished without closing the connection.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             conn = Connection(sock, addr)
             log(conn.peer, "connected")
             threading.Thread(target=serve_connection, args=(shop, conn), daemon=True).start()
