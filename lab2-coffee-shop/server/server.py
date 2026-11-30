@@ -1,0 +1,227 @@
+import argparse
+import os
+import random
+import re
+import socket
+import sys
+import threading
+from datetime import datetime
+
+PRODUCTS = {"coffee": 4, "tea": 3, "croissant": 2}
+MAX_LINE = 1024
+RECV_SIZE = 4096
+QTY_RE = re.compile(r"^[0-9]+$")
+
+_log_lock = threading.Lock()
+
+
+def log(peer, message):
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    with _log_lock:
+        print(f"{stamp} [{peer}] {message}", flush=True)
+
+
+class ProtocolError(Exception):
+    pass
+
+
+def parse_items(args):
+    # Turns ["coffee", "2", "tea", "1"] into {"coffee": 2, "tea": 1}; repeated products are summed.
+    if not args:
+        raise ProtocolError("missing items")
+    if len(args) % 2 != 0:
+        raise ProtocolError("expected <product> <qty> pairs")
+    items = {}
+    for i in range(0, len(args), 2):
+        product, qty_text = args[i].lower(), args[i + 1]
+        if product not in PRODUCTS:
+            raise ProtocolError(f"unknown product {product}")
+        if not QTY_RE.match(qty_text) or int(qty_text) <= 0:
+            raise ProtocolError(f"quantity must be a positive integer: {qty_text}")
+        items[product] = items.get(product, 0) + int(qty_text)
+    return items
+
+
+class Connection:
+    def __init__(self, sock, addr):
+        self.sock = sock
+        self.peer = f"{addr[0]}:{addr[1]}"
+        # Readers and workers both write to the socket, so every send takes this lock.
+        self.send_lock = threading.Lock()
+        self.alive = True
+        self.role = "CLIENT"
+        self.orders = {}
+
+    def send(self, line):
+        data = (line + "\n").encode("utf-8")
+        with self.send_lock:
+            if not self.alive:
+                return False
+            try:
+                self.sock.sendall(data)
+                return True
+            except OSError as exc:
+                self.alive = False
+                log(self.peer, f"send failed: {exc}")
+                return False
+
+    def mark_dead(self):
+        with self.send_lock:
+            self.alive = False
+
+
+class Order:
+    def __init__(self, order_id, conn, items):
+        self.id = order_id
+        self.conn = conn
+        self.items = items
+        self.seconds = sum(qty * PRODUCTS[p] for p, qty in items.items())
+
+
+class Shop:
+    def __init__(self, stock):
+        self.lock = threading.Lock()
+        self.stock = stock
+        self.next_id = 1
+
+    def menu_line(self):
+        with self.lock:
+            return "MENU " + " ".join(f"{p}={self.stock[p]}" for p in PRODUCTS)
+
+    def place_order(self, conn, items):
+        # Check and take every item under one lock, so two clients can never both get the last one.
+        with self.lock:
+            for product, qty in items.items():
+                if self.stock[product] < qty:
+                    return None, product, self.stock[product]
+            for product, qty in items.items():
+                self.stock[product] -= qty
+            order = Order(self.next_id, conn, items)
+            self.next_id += 1
+            conn.orders[order.id] = order
+            return order, None, None
+
+
+def handle_line(shop, conn, raw):
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ProtocolError("invalid UTF-8")
+    if text.endswith("\r"):
+        text = text[:-1]
+    parts = text.split()
+    if not parts:
+        raise ProtocolError("empty command")
+    cmd, args = parts[0].upper(), parts[1:]
+
+    if cmd == "MENU":
+        if args:
+            raise ProtocolError("MENU takes no parameters")
+        conn.send(shop.menu_line())
+    elif cmd == "ORDER":
+        items = parse_items(args)
+        order, short_product, left = shop.place_order(conn, items)
+        if order is None:
+            conn.send(f"REFUSED {short_product} {left}")
+            log(conn.peer, f"order refused: {short_product} left {left}, wanted {items}")
+            return True
+        conn.send(f"ACCEPTED {order.id} {order.seconds}")
+        log(conn.peer, f"order {order.id} accepted {items} ({order.seconds}s)")
+    elif cmd == "QUIT":
+        if args:
+            raise ProtocolError("QUIT takes no parameters")
+        return False
+    else:
+        raise ProtocolError(f"unknown command {parts[0][:32]}")
+    return True
+
+
+def serve_connection(shop, conn):
+    buf = b""
+    discarding = False
+    try:
+        running = True
+        while running:
+            data = conn.sock.recv(RECV_SIZE)
+            if not data:
+                break
+            buf += data
+            # One recv may hold half a line or several lines, so split on b"\n" and keep the rest.
+            while running:
+                idx = buf.find(b"\n")
+                if idx < 0:
+                    if len(buf) >= MAX_LINE:
+                        if not discarding:
+                            conn.send("ERROR line too long")
+                            log(conn.peer, "error: line too long")
+                        discarding = True
+                        buf = b""
+                    break
+                line, buf = buf[:idx], buf[idx + 1:]
+                if discarding:
+                    discarding = False
+                    continue
+                if len(line) + 1 > MAX_LINE:
+                    conn.send("ERROR line too long")
+                    log(conn.peer, "error: line too long")
+                    continue
+                try:
+                    running = handle_line(shop, conn, line)
+                except ProtocolError as exc:
+                    conn.send(f"ERROR {exc}")
+                    log(conn.peer, f"error: {exc}")
+                except Exception as exc:
+                    conn.send("ERROR internal error")
+                    log(conn.peer, f"internal error: {exc!r}")
+    except OSError as exc:
+        log(conn.peer, f"connection error: {exc}")
+    except Exception as exc:
+        log(conn.peer, f"unexpected error: {exc!r}")
+    finally:
+        conn.mark_dead()
+        try:
+            conn.sock.close()
+        except OSError:
+            pass
+        log(conn.peer, "disconnected")
+
+
+def random_stock():
+    return {p: random.randint(10, 50) for p in PRODUCTS}
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Coffee shop TCP server")
+    parser.add_argument("--port", type=int, required=True)
+    args = parser.parse_args()
+
+    shop = Shop(random_stock())
+    log("server", f"stock {shop.menu_line()}")
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if os.name != "nt":
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("0.0.0.0", args.port))
+    listener.listen()
+    # A timeout lets Ctrl+C reach the main thread on Windows too.
+    listener.settimeout(1.0)
+    log("server", f"listening on 0.0.0.0:{args.port}")
+
+    try:
+        while True:
+            try:
+                sock, addr = listener.accept()
+            except socket.timeout:
+                continue
+            sock.settimeout(None)
+            conn = Connection(sock, addr)
+            log(conn.peer, "connected")
+            threading.Thread(target=serve_connection, args=(shop, conn), daemon=True).start()
+    except KeyboardInterrupt:
+        log("server", "shutting down")
+    finally:
+        listener.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
