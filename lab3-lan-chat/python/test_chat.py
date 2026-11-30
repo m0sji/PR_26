@@ -1,0 +1,195 @@
+import json
+import os
+import random
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CHAT = os.path.join(HERE, "chat.py")
+GROUP = "239.255.42.99"
+IFACE = os.environ.get("LANCHAT_TEST_IFACE", "127.0.0.1")
+PASSPHRASE = "test-pass"
+
+
+def free_group_port():
+    return random.randint(40000, 59000)
+
+
+class Peer:
+    def __init__(self, workdir, name, port, extra=()):
+        self.name = name
+        self.lines = []
+        self.lock = threading.Lock()
+        command = [sys.executable, "-u", CHAT, "--name", name, "--port", str(port), "--iface", IFACE, *extra]
+        self.proc = subprocess.Popen(
+            command, cwd=workdir, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, encoding="utf-8", bufsize=1)
+        threading.Thread(target=self.read_output, daemon=True).start()
+
+    def read_output(self):
+        for raw in self.proc.stdout:
+            for part in raw.split("\r"):
+                line = part.strip()
+                while line.startswith(">"):
+                    line = line[1:].strip()
+                if line:
+                    with self.lock:
+                        self.lines.append(line)
+
+    def type(self, line):
+        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.flush()
+
+    def output(self):
+        with self.lock:
+            return list(self.lines)
+
+    def count(self, text):
+        return sum(1 for line in self.output() if text in line)
+
+    def wait_for(self, text, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.count(text):
+                return True
+            time.sleep(0.05)
+        return False
+
+    def direct_port(self):
+        self.wait_for("direct port")
+        for line in self.output():
+            match = re.search(r"direct port (\d+)", line)
+            if match:
+                return int(match.group(1))
+        raise AssertionError("no direct port printed")
+
+    def stop(self):
+        if self.proc.poll() is None:
+            try:
+                self.type("/quit")
+                self.proc.wait(3)
+            except (OSError, subprocess.TimeoutExpired):
+                self.proc.kill()
+                self.proc.wait()
+        for stream in (self.proc.stdin, self.proc.stdout):
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+class ChatTestCase(unittest.TestCase):
+    def setUp(self):
+        self.workdir = tempfile.mkdtemp(prefix="lanchat-")
+        self.port = free_group_port()
+        self.peers = []
+
+    def tearDown(self):
+        for peer in self.peers:
+            peer.stop()
+        shutil.rmtree(self.workdir, ignore_errors=True)
+
+    def start(self, name, wait=True, extra=()):
+        peer = Peer(self.workdir, name, self.port, extra)
+        self.peers.append(peer)
+        if wait:
+            self.assertTrue(peer.wait_for("direct port"), peer.output())
+        return peer
+
+    def read_log(self, name):
+        with open(os.path.join(self.workdir, "logs", name + ".log"), encoding="utf-8") as file:
+            return file.read()
+
+    def send_raw(self, data, endpoint):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(IFACE))
+        sock.sendto(data, endpoint)
+        sock.close()
+
+
+class GeneralChannelTest(ChatTestCase):
+    def test_general_message_reaches_everyone_once(self):
+        peers = [self.start(name) for name in ("Ana", "Ion", "Maria")]
+        time.sleep(0.5)
+        peers[0].type("hello everyone")
+        for peer in peers:
+            self.assertTrue(peer.wait_for("[general] Ana: hello everyone"), peer.output())
+        time.sleep(0.5)
+        for peer in peers:
+            self.assertEqual(peer.count("[general] Ana: hello everyone"), 1, peer.output())
+
+    def test_long_message_is_refused_locally(self):
+        ana = self.start("Ana")
+        ion = self.start("Ion")
+        ana.type("x" * 501)
+        self.assertTrue(ana.wait_for("too long"), ana.output())
+        ana.type("y" * 500)
+        self.assertTrue(ion.wait_for("[general] Ana: " + "y" * 500))
+        self.assertEqual(ion.count("x" * 501), 0)
+
+
+class RobustnessTest(ChatTestCase):
+    def bad_datagrams(self):
+        base = {"v": 1, "type": "msg", "id": "a" * 32, "name": "Evil", "port": 5000, "text": "hi"}
+
+        def variant(**changes):
+            msg = dict(base)
+            for key, value in changes.items():
+                if value is None:
+                    msg.pop(key)
+                else:
+                    msg[key] = value
+            return json.dumps(msg).encode()
+
+        return [
+            os.urandom(300),
+            b"\xff\xfe\xfa not utf-8",
+            b"{not json",
+            b"[1, 2, 3]",
+            b"[" * 1000 + b"]" * 1000,
+            json.dumps({**base, "text": "z" * 1500}).encode(),
+            variant(v=2),
+            variant(v=True),
+            variant(type="shout"),
+            variant(id="not-an-id"),
+            variant(name=None),
+            variant(port="5000"),
+            variant(text=None),
+            variant(text=42),
+            variant(text=""),
+            variant(text="t" * 501),
+        ]
+
+    def test_garbage_is_dropped_and_peers_keep_running(self):
+        ana = self.start("Ana")
+        ion = self.start("Ion")
+        targets = [(GROUP, self.port), ("127.0.0.1", self.port),
+                   ("127.0.0.1", ana.direct_port()), ("127.0.0.1", ion.direct_port())]
+        bad = self.bad_datagrams()
+        for target in targets:
+            for data in bad:
+                self.send_raw(data, target)
+        time.sleep(0.5)
+        for peer in (ana, ion):
+            self.assertIsNone(peer.proc.poll())
+            self.assertEqual(peer.count("Evil"), 0, peer.output())
+        log = self.read_log("Ana")
+        for reason in ("too big", "not utf-8", "bad json", "not an object", "bad version",
+                       "unknown type", "bad id", "bad name", "bad port", "missing or bad text",
+                       "bad text length"):
+            self.assertIn("drop: " + reason, log)
+        ana.type("still alive")
+        self.assertTrue(ion.wait_for("[general] Ana: still alive"), ion.output())
+        self.assertTrue(ana.wait_for("[general] Ana: still alive"), ana.output())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
