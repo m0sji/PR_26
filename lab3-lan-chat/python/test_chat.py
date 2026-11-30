@@ -15,6 +15,8 @@ import chat
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CHAT = os.path.join(HERE, "chat.py")
+JAVA_SOURCE = os.path.join(HERE, "..", "java", "src", "LanChat.java")
+PYTHON_PEER = [sys.executable, "-u", CHAT]
 GROUP = "239.255.42.99"
 IFACE = os.environ.get("LANCHAT_TEST_IFACE", "127.0.0.1")
 PASSPHRASE = "test-pass"
@@ -25,11 +27,11 @@ def free_group_port():
 
 
 class Peer:
-    def __init__(self, workdir, name, port, passphrase=PASSPHRASE):
+    def __init__(self, workdir, name, port, passphrase=PASSPHRASE, program=PYTHON_PEER):
         self.name = name
         self.lines = []
         self.lock = threading.Lock()
-        command = [sys.executable, "-u", CHAT, "--name", name, "--port", str(port), "--iface", IFACE, "--pass", passphrase]
+        command = [*program, "--name", name, "--port", str(port), "--iface", IFACE, "--pass", passphrase]
         self.proc = subprocess.Popen(
             command, cwd=workdir, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, encoding="utf-8", bufsize=1)
@@ -98,8 +100,8 @@ class ChatTestCase(unittest.TestCase):
             peer.stop()
         shutil.rmtree(self.workdir, ignore_errors=True)
 
-    def start(self, name, wait=True, passphrase=PASSPHRASE):
-        peer = Peer(self.workdir, name, self.port, passphrase)
+    def start(self, name, wait=True, passphrase=PASSPHRASE, program=PYTHON_PEER):
+        peer = Peer(self.workdir, name, self.port, passphrase, program)
         self.peers.append(peer)
         if wait:
             self.assertTrue(peer.wait_for("direct port"), peer.output())
@@ -314,6 +316,77 @@ class RobustnessTest(ChatTestCase):
         ana.type("still alive")
         self.assertTrue(ion.wait_for("[general] Ana: still alive"), ion.output())
         self.assertTrue(ana.wait_for("[general] Ana: still alive"), ana.output())
+
+
+@unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "Java 17 is not installed")
+class JavaInteropTest(ChatTestCase):
+    def setUp(self):
+        super().setUp()
+        classes = os.path.join(self.workdir, "classes")
+        subprocess.run(["javac", "-d", classes, JAVA_SOURCE], check=True)
+        self.java_peer = ["java", "-cp", classes, "LanChat"]
+
+    def test_python_and_java_chat_together(self):
+        ana = self.start("Ana")
+        jon = self.start("Jon", program=self.java_peer)
+        self.assertTrue(jon.wait_for("Online: Ana"), jon.output())
+        self.assertTrue(ana.wait_for("* Jon joined the chat"), ana.output())
+        ana.type("hi from python")
+        jon.type("hi from java, ăîșț ✓")
+        for peer in (ana, jon):
+            self.assertTrue(peer.wait_for("[general] Ana: hi from python"), peer.output())
+            self.assertTrue(peer.wait_for("[general] Jon: hi from java, ăîșț ✓"), peer.output())
+        ana.type("/msg Jon secret for java")
+        jon.type("/msg Ana secret for python")
+        self.assertTrue(jon.wait_for("[private] Ana: secret for java"), jon.output())
+        self.assertTrue(ana.wait_for("[private] Jon: secret for python"), ana.output())
+        jon.type("/users")
+        self.assertTrue(jon.wait_for("Online (2)"), jon.output())
+        time.sleep(0.5)
+        for peer in (ana, jon):
+            self.assertEqual(peer.count("[general] Ana: hi from python"), 1, peer.output())
+            self.assertEqual(peer.count("[general] Jon: hi from java"), 1, peer.output())
+
+    def test_java_refuses_taken_name_and_drops_wrong_key(self):
+        self.start("Ana")
+        copy = self.start("Ana", wait=False, program=self.java_peer)
+        self.assertEqual(copy.proc.wait(10), 1)
+        self.assertTrue(copy.wait_for("Cannot join"), copy.output())
+        jon = self.start("Jon", passphrase="other", program=self.java_peer)
+        ana = self.peers[0]
+        self.assertTrue(ana.wait_for("* Jon joined the chat"), ana.output())
+        ana.type("/msg Jon hidden")
+        self.assertTrue(jon.wait_for("drop: bad tag"), jon.output())
+        self.assertTrue(ana.wait_for("Jon could not read your private message"), ana.output())
+        self.assertEqual(jon.count("hidden"), 0)
+
+    def test_java_survives_garbage(self):
+        jon = self.start("Jon", program=self.java_peer)
+        ana = self.start("Ana")
+        bad = RobustnessTest.bad_datagrams(self)
+        for target in [(GROUP, self.port), ("127.0.0.1", jon.direct_port())]:
+            for data in bad:
+                self.send_raw(data, target)
+        time.sleep(0.5)
+        self.assertIsNone(jon.proc.poll())
+        self.assertEqual(jon.count("Evil"), 0, jon.output())
+        log = self.read_log("Jon")
+        for reason in ("too big", "not utf-8", "bad json", "not an object", "bad version",
+                       "unknown type", "bad id", "bad name", "bad port", "missing or bad text",
+                       "bad text length"):
+            self.assertIn("drop: " + reason, log)
+        jon.type("still alive")
+        self.assertTrue(ana.wait_for("[general] Jon: still alive"), ana.output())
+
+    def test_java_timeout_and_quit(self):
+        jon = self.start("Jon", program=self.java_peer)
+        ana = self.start("Ana")
+        maria = self.start("Maria")
+        self.assertTrue(jon.wait_for("* Maria joined the chat"), jon.output())
+        maria.type("/quit")
+        self.assertTrue(jon.wait_for("* Maria left the chat", timeout=2.0), jon.output())
+        ana.proc.kill()
+        self.assertTrue(jon.wait_for("* Ana left the chat", timeout=20.0), jon.output())
 
 
 if __name__ == "__main__":
