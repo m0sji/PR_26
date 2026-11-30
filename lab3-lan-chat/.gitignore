@@ -6,3 +6,4 @@ CLAUDE.md
 CLAUDE.local.md
 .claude/
 *.local.json
+.venv/
