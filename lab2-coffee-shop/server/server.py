@@ -9,6 +9,7 @@ import threading
 from datetime import datetime
 
 PRODUCTS = {"coffee": 4, "tea": 3, "croissant": 2}
+LOW_STOCK = 5
 MAX_LINE = 1024
 RECV_SIZE = 4096
 QTY_RE = re.compile(r"^[0-9]+$")
@@ -93,6 +94,10 @@ class Shop:
         self.stock = stock
         self.next_id = 1
         self.orders = queue.Queue()
+        # A single provider; alerts raised while none is connected wait in pending_alerts.
+        self.provider_lock = threading.Lock()
+        self.provider = None
+        self.pending_alerts = {}
 
     def menu_line(self):
         with self.lock:
@@ -109,7 +114,54 @@ class Shop:
             order = Order(self.next_id, conn, items)
             self.next_id += 1
             conn.orders[order.id] = order
-            return order, None, None
+            low = [(p, self.stock[p]) for p in items if self.stock[p] < LOW_STOCK]
+        for product, left in low:
+            self.alert(product, left)
+        return order, None, None
+
+    def deliver(self, items):
+        with self.lock:
+            for product, qty in items.items():
+                self.stock[product] += qty
+        with self.provider_lock:
+            for product in items:
+                self.pending_alerts.pop(product, None)
+
+    def alert(self, product, left):
+        with self.provider_lock:
+            provider = self.provider
+            if provider is None:
+                self.pending_alerts[product] = left
+                log("server", f"no provider, alert queued: {product} {left}")
+                return
+        if provider.send(f"ALERT {product} {left}"):
+            log(provider.peer, f"alert sent: {product} {left}")
+        else:
+            with self.provider_lock:
+                self.pending_alerts[product] = left
+
+    def set_provider(self, conn):
+        with self.provider_lock:
+            if self.provider is not None and self.provider is not conn:
+                return False
+            self.provider = conn
+            pending = list(self.pending_alerts)
+            self.pending_alerts.clear()
+        log(conn.peer, "provider connected")
+        # Send the queued alerts with the current amounts, skipping products restocked meanwhile.
+        for product in pending:
+            with self.lock:
+                left = self.stock[product]
+            if left < LOW_STOCK:
+                self.alert(product, left)
+        return True
+
+    def clear_provider(self, conn):
+        with self.provider_lock:
+            if self.provider is not conn:
+                return
+            self.provider = None
+        log(conn.peer, "provider left, shop keeps working")
 
     def cancel_order(self, order):
         # The state check under the lock makes sure the stock is returned exactly once,
@@ -168,7 +220,17 @@ def handle_line(shop, conn, raw):
         raise ProtocolError("empty command")
     cmd, args = parts[0].upper(), parts[1:]
 
-    if cmd == "MENU":
+    if cmd == "ROLE":
+        if len(args) != 1 or args[0].upper() not in ("CLIENT", "PROVIDER"):
+            raise ProtocolError("usage: ROLE CLIENT|PROVIDER")
+        role = args[0].upper()
+        if role == "PROVIDER":
+            if not shop.set_provider(conn):
+                raise ProtocolError("provider already connected")
+        else:
+            shop.clear_provider(conn)
+        conn.role = role
+    elif cmd == "MENU":
         if args:
             raise ProtocolError("MENU takes no parameters")
         conn.send(shop.menu_line())
@@ -183,6 +245,13 @@ def handle_line(shop, conn, raw):
         conn.send(f"ACCEPTED {order.id} {order.seconds}")
         log(conn.peer, f"order {order.id} accepted {items} ({order.seconds}s)")
         shop.enqueue(order)
+    elif cmd == "DELIVER":
+        if conn.role != "PROVIDER":
+            raise ProtocolError("only provider can deliver")
+        items = parse_items(args)
+        shop.deliver(items)
+        conn.send("DELIVERED")
+        log(conn.peer, f"delivered {items}")
     elif cmd == "QUIT":
         if args:
             raise ProtocolError("QUIT takes no parameters")
@@ -236,6 +305,7 @@ def serve_connection(shop, conn):
     finally:
         conn.mark_dead()
         shop.cancel_orders(conn)
+        shop.clear_provider(conn)
         try:
             conn.sock.close()
         except OSError:
