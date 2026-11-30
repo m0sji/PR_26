@@ -1,5 +1,6 @@
 import argparse
 import os
+import queue
 import random
 import re
 import socket
@@ -11,6 +12,11 @@ PRODUCTS = {"coffee": 4, "tea": 3, "croissant": 2}
 MAX_LINE = 1024
 RECV_SIZE = 4096
 QTY_RE = re.compile(r"^[0-9]+$")
+
+WAITING = "WAITING"
+PREPARING = "PREPARING"
+DONE = "DONE"
+CANCELLED = "CANCELLED"
 
 _log_lock = threading.Lock()
 
@@ -76,6 +82,9 @@ class Order:
         self.conn = conn
         self.items = items
         self.seconds = sum(qty * PRODUCTS[p] for p, qty in items.items())
+        self.state = WAITING
+        # Set when the order is cancelled, so a worker waiting on it wakes up at once.
+        self.cancel_event = threading.Event()
 
 
 class Shop:
@@ -83,6 +92,7 @@ class Shop:
         self.lock = threading.Lock()
         self.stock = stock
         self.next_id = 1
+        self.orders = queue.Queue()
 
     def menu_line(self):
         with self.lock:
@@ -100,6 +110,29 @@ class Shop:
             self.next_id += 1
             conn.orders[order.id] = order
             return order, None, None
+
+    def enqueue(self, order):
+        self.orders.put(order)
+
+    def worker(self, number):
+        name = f"worker-{number}"
+        while True:
+            order = self.orders.get()
+            with self.lock:
+                if order.state != WAITING:
+                    continue
+                order.state = PREPARING
+            log(name, f"preparing order {order.id} for {order.conn.peer} ({order.seconds}s)")
+            # Waiting on the event instead of sleeping lets a cancellation stop the work immediately.
+            order.cancel_event.wait(order.seconds)
+            with self.lock:
+                if order.state != PREPARING:
+                    log(name, f"stopped order {order.id}")
+                    continue
+                order.state = DONE
+                order.conn.orders.pop(order.id, None)
+            if order.conn.send(f"READY {order.id}"):
+                log(order.conn.peer, f"order {order.id} ready")
 
 
 def handle_line(shop, conn, raw):
@@ -125,8 +158,10 @@ def handle_line(shop, conn, raw):
             conn.send(f"REFUSED {short_product} {left}")
             log(conn.peer, f"order refused: {short_product} left {left}, wanted {items}")
             return True
+        # ACCEPTED goes out before the order is queued, so READY can never overtake it.
         conn.send(f"ACCEPTED {order.id} {order.seconds}")
         log(conn.peer, f"order {order.id} accepted {items} ({order.seconds}s)")
+        shop.enqueue(order)
     elif cmd == "QUIT":
         if args:
             raise ProtocolError("QUIT takes no parameters")
@@ -193,10 +228,16 @@ def random_stock():
 def main():
     parser = argparse.ArgumentParser(description="Coffee shop TCP server")
     parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--workers", type=int, default=os.cpu_count() or 1)
     args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("--workers must be at least 1")
 
     shop = Shop(random_stock())
     log("server", f"stock {shop.menu_line()}")
+    for n in range(1, args.workers + 1):
+        threading.Thread(target=shop.worker, args=(n,), daemon=True).start()
+    log("server", f"{args.workers} workers started")
 
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     if os.name != "nt":
