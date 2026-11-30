@@ -5,12 +5,18 @@ import re
 import socket
 import sys
 import threading
+import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
 
 DEFAULT_PORT = 42424
 DEFAULT_GROUP = "239.255.42.99"
 PROTOCOL_VERSION = 1
+JOIN_WAIT = 1.0
+HEARTBEAT_INTERVAL = 5.0
+PEER_TIMEOUT = 15.0
+TIMER_TICK = 0.5
 MAX_TEXT_CHARS = 500
 MAX_DATAGRAM_BYTES = 1400
 RECV_BUFFER = 65535
@@ -21,6 +27,11 @@ LOG_DIR = "logs"
 PROMPT = "> "
 
 TYPE_FIELDS = {
+    "hello": {},
+    "here": {},
+    "taken": {},
+    "heartbeat": {},
+    "bye": {},
     "msg": {"text": str},
 }
 
@@ -98,6 +109,14 @@ def open_direct_socket():
     return sock
 
 
+@dataclass
+class Peer:
+    id: str
+    ip: str
+    port: int
+    last_seen: float
+
+
 class DatagramLog:
     def __init__(self, path):
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -119,7 +138,13 @@ class Chat:
         self.port = port
         self.group = group
         self.id = uuid.uuid4().hex
+        self.peers = {}
+        self.peers_lock = threading.Lock()
         self.print_lock = threading.Lock()
+        self.state_lock = threading.Lock()
+        self.joined = False
+        self.refused = threading.Event()
+        self.refuse_reason = ""
         self.stopping = threading.Event()
         self.log = DatagramLog(os.path.join(LOG_DIR, name + ".log"))
         self.group_sock = open_group_socket(group, port, iface)
@@ -145,6 +170,9 @@ class Chat:
 
     def send_group(self, kind, **fields):
         self.send(self.group_sock, self.build(kind, **fields), (self.group, self.port), kind)
+
+    def send_direct(self, kind, endpoint, **fields):
+        self.send(self.direct_sock, self.build(kind, **fields), endpoint, kind)
 
     def start_receivers(self):
         for sock in (self.group_sock, self.direct_sock):
@@ -181,8 +209,102 @@ class Chat:
         else:
             self.log.write("RECV", addr, msg["type"], len(data))
 
+    def on_hello(self, msg, ip):
+        if msg["name"] == self.name:
+            return self.on_name_clash(msg, ip)
+        self.touch_peer(msg, ip)
+        if self.joined:
+            self.send_direct("here", (ip, msg["port"]))
+        return None
+
+    def on_name_clash(self, msg, ip):
+        if self.joined or self.id < msg["id"]:
+            self.send_direct("taken", (ip, msg["port"]))
+        else:
+            self.refuse(f"another peer is joining as {self.name} at the same time")
+        return None
+
+    def on_here(self, msg, ip):
+        if msg["name"] == self.name:
+            return "my name"
+        self.touch_peer(msg, ip)
+        return None
+
+    def on_taken(self, msg, ip):
+        if msg["name"] != self.name:
+            return "not my name"
+        if self.joined:
+            return "already joined"
+        self.refuse(f"the name {self.name} is already used by {ip}")
+        return None
+
+    def on_heartbeat(self, msg, ip):
+        self.touch_peer(msg, ip)
+        return None
+
+    def on_bye(self, msg, ip):
+        with self.peers_lock:
+            peer = self.peers.get(msg["name"])
+            if peer is None or peer.id != msg["id"]:
+                return "unknown peer"
+            del self.peers[msg["name"]]
+        self.say(f"* {msg['name']} left the chat")
+        return None
+
     def on_msg(self, msg, ip):
+        self.touch_peer(msg, ip)
         self.show_general(msg)
+        return None
+
+    def touch_peer(self, msg, ip):
+        name = msg["name"]
+        if name == self.name:
+            return
+        with self.peers_lock:
+            old = self.peers.get(name)
+            if old is not None and old.id != msg["id"] and msg["type"] == "hello":
+                return
+            self.peers[name] = Peer(msg["id"], ip, msg["port"], time.monotonic())
+        if old is None and self.joined:
+            self.say(f"* {name} joined the chat")
+
+    def remove_silent_peers(self):
+        now = time.monotonic()
+        with self.peers_lock:
+            gone = [name for name, peer in self.peers.items() if now - peer.last_seen > PEER_TIMEOUT]
+            for name in gone:
+                del self.peers[name]
+        for name in gone:
+            self.say(f"* {name} left the chat")
+
+    def timer_loop(self):
+        next_heartbeat = time.monotonic() + HEARTBEAT_INTERVAL
+        while not self.stopping.wait(TIMER_TICK):
+            if time.monotonic() >= next_heartbeat:
+                self.send_group("heartbeat")
+                next_heartbeat += HEARTBEAT_INTERVAL
+            self.remove_silent_peers()
+
+    def refuse(self, reason):
+        with self.state_lock:
+            if self.joined or self.refused.is_set():
+                return
+            self.refuse_reason = reason
+            self.refused.set()
+
+    def join(self):
+        self.send_group("hello")
+        self.refused.wait(JOIN_WAIT)
+        with self.state_lock:
+            if self.refused.is_set():
+                return False
+            self.joined = True
+        threading.Thread(target=self.timer_loop, daemon=True).start()
+        return True
+
+    def online_names(self):
+        with self.peers_lock:
+            return sorted(self.peers)
 
     def show_general(self, msg):
         self.say(f"[general] {msg['name']}: {msg['text']}")
@@ -230,13 +352,21 @@ class Chat:
         self.send(self.group_sock, data, (self.group, self.port), "msg")
 
     def cmd_help(self, rest):
-        self.say("* Commands: /quit. Any other line goes to the general channel.")
+        self.say("* Commands: /users, /quit. Any other line goes to the general channel.")
+        return True
+
+    def cmd_users(self, rest):
+        with self.peers_lock:
+            rows = [f"  {name} {peer.ip}:{peer.port}" for name, peer in sorted(self.peers.items())]
+        self.say("\n".join([f"* Online ({len(rows) + 1}):", f"  {self.name} (you)"] + rows))
         return True
 
     def cmd_quit(self, rest):
         return False
 
     def shutdown(self):
+        if self.joined:
+            self.send_group("bye")
         self.stopping.set()
         self.group_sock.close()
         self.direct_sock.close()
@@ -244,6 +374,7 @@ class Chat:
 
 COMMANDS = {
     "/help": Chat.cmd_help,
+    "/users": Chat.cmd_users,
     "/quit": Chat.cmd_quit,
 }
 
@@ -271,7 +402,12 @@ def main():
         print(f"* Cannot open the sockets: {err}")
         return 1
     chat.start_receivers()
-    chat.say(f"* Chatting as {chat.name} (direct port {chat.direct_port}). Type /help")
+    if not chat.join():
+        print(f"* Cannot join: {chat.refuse_reason}. Choose another --name.")
+        chat.shutdown()
+        return 1
+    others = ", ".join(chat.online_names()) or "nobody else yet"
+    chat.say(f"* Joined as {chat.name} (direct port {chat.direct_port}). Online: {others}. Type /help")
     chat.input_loop()
     chat.shutdown()
     return 0

@@ -136,6 +136,53 @@ class GeneralChannelTest(ChatTestCase):
         self.assertEqual(ion.count("x" * 501), 0)
 
 
+class DiscoveryTest(ChatTestCase):
+    def test_duplicate_name_is_refused(self):
+        self.start("Ana")
+        copy = self.start("Ana", wait=False)
+        self.assertEqual(copy.proc.wait(5), 1)
+        self.assertTrue(copy.wait_for("Cannot join"), copy.output())
+
+    def test_same_name_at_the_same_time_leaves_one_peer(self):
+        first = self.start("Bob", wait=False)
+        second = self.start("Bob", wait=False)
+        time.sleep(3)
+        still_running = [peer for peer in (first, second) if peer.proc.poll() is None]
+        self.assertEqual(len(still_running), 1, first.output() + second.output())
+
+    def test_users_lists_everyone_within_one_second(self):
+        ana = self.start("Ana")
+        ion = self.start("Ion")
+        maria = self.start("Maria")
+        self.assertTrue(maria.wait_for("Online: Ana, Ion"), maria.output())
+        for peer in (ana, ion, maria):
+            peer.type("/users")
+        for peer in (ana, ion, maria):
+            self.assertTrue(peer.wait_for("Online (3)", timeout=1.0), peer.output())
+            others = {"Ana", "Ion", "Maria"} - {peer.name}
+            for name in others:
+                self.assertTrue(any(re.search(rf"^{name} \d+\.\d+\.\d+\.\d+:\d+$", line)
+                                    for line in peer.output()), peer.output())
+        self.assertTrue(ana.wait_for("* Maria joined the chat"), ana.output())
+
+    def test_quit_is_reported_at_once(self):
+        ana = self.start("Ana")
+        ion = self.start("Ion")
+        ion.type("/quit")
+        self.assertTrue(ana.wait_for("* Ion left the chat", timeout=2.0), ana.output())
+
+    def test_killed_peer_is_reported_after_timeout(self):
+        ana = self.start("Ana")
+        ion = self.start("Ion")
+        self.assertTrue(ana.wait_for("* Ion joined the chat"), ana.output())
+        ion.proc.kill()
+        killed_at = time.monotonic()
+        self.assertTrue(ana.wait_for("* Ion left the chat", timeout=20.0), ana.output())
+        elapsed = time.monotonic() - killed_at
+        self.assertGreaterEqual(elapsed, 10.0)
+        self.assertLessEqual(elapsed, 17.0)
+
+
 class RobustnessTest(ChatTestCase):
     def bad_datagrams(self):
         base = {"v": 1, "type": "msg", "id": "a" * 32, "name": "Evil", "port": 5000, "text": "hi"}
