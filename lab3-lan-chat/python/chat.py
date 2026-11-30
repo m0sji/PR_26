@@ -1,4 +1,6 @@
 import argparse
+import base64
+import hashlib
 import json
 import os
 import re
@@ -9,6 +11,9 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 DEFAULT_PORT = 42424
 DEFAULT_GROUP = "239.255.42.99"
@@ -23,6 +28,12 @@ RECV_BUFFER = 65535
 MULTICAST_TTL = 1
 NAME_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,20}")
 ID_PATTERN = re.compile(r"[0-9a-f]{32}")
+MAX_REASON_CHARS = 100
+KDF_ITERATIONS = 200_000
+KDF_SALT_PREFIX = b"lan-chat-v1|"
+KEY_BYTES = 32
+NONCE_BYTES = 12
+TAG_BYTES = 16
 LOG_DIR = "logs"
 PROMPT = "> "
 
@@ -33,7 +44,8 @@ TYPE_FIELDS = {
     "heartbeat": {},
     "bye": {},
     "msg": {"text": str},
-    "pm": {"to": str, "text": str},
+    "pm": {"to": str, "nonce": str, "ct": str},
+    "pm_err": {"to": str, "reason": str},
 }
 
 
@@ -81,11 +93,55 @@ def find_problem(msg):
     for field, field_type in TYPE_FIELDS[kind].items():
         if not isinstance(msg.get(field), field_type):
             return "missing or bad " + field
-    if kind in ("msg", "pm") and not 1 <= len(msg["text"]) <= MAX_TEXT_CHARS:
+    if kind == "msg" and not 1 <= len(msg["text"]) <= MAX_TEXT_CHARS:
         return "bad text length"
-    if kind == "pm" and not is_valid_name(msg["to"]):
+    if kind in ("pm", "pm_err") and not is_valid_name(msg["to"]):
         return "bad to"
+    if kind == "pm_err" and len(msg["reason"]) > MAX_REASON_CHARS:
+        return "reason too long"
     return None
+
+
+class DecryptError(Exception):
+    pass
+
+
+def derive_key(passphrase, port):
+    salt = KDF_SALT_PREFIX + str(port).encode("ascii")
+    return hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), salt, KDF_ITERATIONS, KEY_BYTES)
+
+
+def private_aad(sender, receiver):
+    return (sender + "|" + receiver).encode("utf-8")
+
+
+def encrypt_private(key, sender, receiver, text):
+    nonce = os.urandom(NONCE_BYTES)
+    ct = AESGCM(key).encrypt(nonce, text.encode("utf-8"), private_aad(sender, receiver))
+    return base64.b64encode(nonce).decode("ascii"), base64.b64encode(ct).decode("ascii")
+
+
+def decrypt_private(key, sender, receiver, nonce_b64, ct_b64):
+    try:
+        nonce = base64.b64decode(nonce_b64, validate=True)
+        ct = base64.b64decode(ct_b64, validate=True)
+    except ValueError:
+        raise DecryptError("bad base64")
+    if len(nonce) != NONCE_BYTES:
+        raise DecryptError("bad nonce")
+    if len(ct) < TAG_BYTES:
+        raise DecryptError("bad ciphertext")
+    try:
+        plain = AESGCM(key).decrypt(nonce, ct, private_aad(sender, receiver))
+    except InvalidTag:
+        raise DecryptError("bad tag")
+    try:
+        text = plain.decode("utf-8")
+    except UnicodeDecodeError:
+        raise DecryptError("not utf-8")
+    if not 1 <= len(text) <= MAX_TEXT_CHARS:
+        raise DecryptError("bad text length")
+    return text
 
 
 def open_group_socket(group, port, iface):
@@ -136,11 +192,12 @@ class DatagramLog:
 
 
 class Chat:
-    def __init__(self, name, port, group, iface):
+    def __init__(self, name, port, passphrase, group, iface):
         self.name = name
         self.port = port
         self.group = group
         self.id = uuid.uuid4().hex
+        self.key = derive_key(passphrase, port)
         self.peers = {}
         self.peers_lock = threading.Lock()
         self.print_lock = threading.Lock()
@@ -263,7 +320,22 @@ class Chat:
         if msg["to"] != self.name:
             return "not for me"
         self.touch_peer(msg, ip)
-        self.say(f"[private] {msg['name']}: {msg['text']}")
+        try:
+            text = decrypt_private(self.key, msg["name"], self.name, msg["nonce"], msg["ct"])
+        except DecryptError as err:
+            reason = str(err)
+            self.say(f"* drop: {reason} (private message from {msg['name']})")
+            self.send_direct("pm_err", (ip, msg["port"]), to=msg["name"], reason=reason)
+            return reason
+        self.say(f"[private] {msg['name']}: {text}")
+        return None
+
+    def on_pm_err(self, msg, ip):
+        if msg["to"] != self.name:
+            return "not for me"
+        self.touch_peer(msg, ip)
+        self.say(f"* {msg['name']} could not read your private message ({msg['reason']}). "
+                 "Check that you both use the same --pass")
         return None
 
     def touch_peer(self, msg, ip):
@@ -378,7 +450,8 @@ class Chat:
         if peer is None:
             self.say(f"* {name} is not online. Type /users")
             return True
-        data = self.build("pm", to=name, text=text)
+        nonce, ct = encrypt_private(self.key, self.name, name, text)
+        data = self.build("pm", to=name, nonce=nonce, ct=ct)
         if self.datagram_too_big(data):
             return True
         self.send(self.direct_sock, data, (peer.ip, peer.port), "pm")
@@ -414,6 +487,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Chat on the local network over UDP")
     parser.add_argument("--name", required=True)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--pass", dest="passphrase", required=True, help="shared passphrase for private messages")
     parser.add_argument("--group", default=DEFAULT_GROUP)
     parser.add_argument("--iface", default=None, help="IPv4 address of the interface to use for multicast")
     args = parser.parse_args()
@@ -421,6 +495,8 @@ def parse_args():
         parser.error("name must be 1-20 characters: letters, digits, _ or -")
     if not 1 <= args.port <= 65535:
         parser.error("port must be 1..65535")
+    if not args.passphrase:
+        parser.error("passphrase must not be empty")
     return args
 
 
@@ -428,7 +504,7 @@ def main():
     args = parse_args()
     sys.stdout.reconfigure(errors="replace")
     try:
-        chat = Chat(args.name, args.port, args.group, args.iface)
+        chat = Chat(args.name, args.port, args.passphrase, args.group, args.iface)
     except OSError as err:
         print(f"* Cannot open the sockets: {err}")
         return 1

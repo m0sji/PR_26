@@ -11,6 +11,8 @@ import threading
 import time
 import unittest
 
+import chat
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 CHAT = os.path.join(HERE, "chat.py")
 GROUP = "239.255.42.99"
@@ -23,11 +25,11 @@ def free_group_port():
 
 
 class Peer:
-    def __init__(self, workdir, name, port, extra=()):
+    def __init__(self, workdir, name, port, passphrase=PASSPHRASE):
         self.name = name
         self.lines = []
         self.lock = threading.Lock()
-        command = [sys.executable, "-u", CHAT, "--name", name, "--port", str(port), "--iface", IFACE, *extra]
+        command = [sys.executable, "-u", CHAT, "--name", name, "--port", str(port), "--iface", IFACE, "--pass", passphrase]
         self.proc = subprocess.Popen(
             command, cwd=workdir, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, encoding="utf-8", bufsize=1)
@@ -96,8 +98,8 @@ class ChatTestCase(unittest.TestCase):
             peer.stop()
         shutil.rmtree(self.workdir, ignore_errors=True)
 
-    def start(self, name, wait=True, extra=()):
-        peer = Peer(self.workdir, name, self.port, extra)
+    def start(self, name, wait=True, passphrase=PASSPHRASE):
+        peer = Peer(self.workdir, name, self.port, passphrase)
         self.peers.append(peer)
         if wait:
             self.assertTrue(peer.wait_for("direct port"), peer.output())
@@ -199,10 +201,64 @@ class PrivateMessageTest(ChatTestCase):
         self.assertNotIn(" pm ", self.read_log("Maria"))
         self.assertEqual(len(re.findall(r" RECV \S+ pm ", self.read_log("Ion"))), 1)
 
+    def test_wrong_passphrase_drops_private_message(self):
+        ana = self.start("Ana")
+        ion = self.start("Ion", passphrase="another-pass")
+        self.assertTrue(ana.wait_for("* Ion joined the chat"), ana.output())
+        ana.type("/msg Ion top secret")
+        self.assertTrue(ion.wait_for("drop: bad tag"), ion.output())
+        self.assertTrue(ana.wait_for("Ion could not read your private message (bad tag)"), ana.output())
+        self.assertEqual(ion.count("top secret"), 0, ion.output())
+        self.assertIn("drop: bad tag", self.read_log("Ion"))
+        self.assertIsNone(ion.proc.poll())
+
+    def test_private_text_is_not_sent_in_plaintext(self):
+        sniffer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sniffer.bind(("127.0.0.1", 0))
+        sniffer.settimeout(3)
+        ana = self.start("Ana")
+        fake_hello = {"v": 1, "type": "hello", "id": "f" * 32, "name": "Spy", "port": sniffer.getsockname()[1]}
+        self.send_raw(json.dumps(fake_hello).encode(), (GROUP, self.port))
+        self.assertTrue(ana.wait_for("* Spy joined the chat"), ana.output())
+        ana.type("/msg Spy plain words")
+        data = b""
+        while b'"pm"' not in data:
+            data, _ = sniffer.recvfrom(2048)
+        sniffer.close()
+        msg = json.loads(data)
+        self.assertNotIn(b"plain words", data)
+        key = chat.derive_key(PASSPHRASE, self.port)
+        self.assertEqual(chat.decrypt_private(key, "Ana", "Spy", msg["nonce"], msg["ct"]), "plain words")
+        with self.assertRaises(chat.DecryptError):
+            chat.decrypt_private(key, "Ana", "Ion", msg["nonce"], msg["ct"])
+
     def test_unknown_name_gives_local_error(self):
         ana = self.start("Ana")
         ana.type("/msg Nobody hi")
         self.assertTrue(ana.wait_for("Nobody is not online"), ana.output())
+
+
+class CryptoTest(unittest.TestCase):
+    def test_known_key_and_ciphertext(self):
+        key = chat.derive_key("secret", 42424)
+        self.assertEqual(key.hex(), "ecff39ffe950490d48dbe3bc6abbbcc7932bf1a4275711421f0f2d3ca0ac00f6")
+        ct = "bbNN1/vIbxEo8XfSlH1mB1uVeJBS5CnPOteRXmz8xw=="
+        self.assertEqual(chat.decrypt_private(key, "Ana", "Ion", "AAECAwQFBgcICQoL", ct), "see you at five")
+
+    def test_fresh_nonce_for_every_message(self):
+        key = chat.derive_key("secret", 42424)
+        first = chat.encrypt_private(key, "Ana", "Ion", "same text")
+        second = chat.encrypt_private(key, "Ana", "Ion", "same text")
+        self.assertNotEqual(first[0], second[0])
+        self.assertNotEqual(first[1], second[1])
+
+    def test_bad_inputs_raise_decrypt_error(self):
+        key = chat.derive_key("secret", 42424)
+        nonce, ct = chat.encrypt_private(key, "Ana", "Ion", "hi")
+        for args in [("!!", ct), (nonce, "%%"), ("AAAA", ct), (nonce, "AAAA"),
+                     (nonce, ct[:-4] + "AAA=")]:
+            with self.assertRaises(chat.DecryptError):
+                chat.decrypt_private(key, "Ana", "Ion", *args)
 
 
 class RobustnessTest(ChatTestCase):
