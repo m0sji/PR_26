@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import queue
 import random
@@ -13,6 +14,7 @@ LOW_STOCK = 5
 MAX_LINE = 1024
 RECV_SIZE = 4096
 QTY_RE = re.compile(r"^[0-9]+$")
+STOCK_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stock.json")
 
 WAITING = "WAITING"
 PREPARING = "PREPARING"
@@ -89,15 +91,28 @@ class Order:
 
 
 class Shop:
-    def __init__(self, stock):
+    def __init__(self, stock, stock_file=None):
         self.lock = threading.Lock()
         self.stock = stock
+        self.stock_file = stock_file
         self.next_id = 1
         self.orders = queue.Queue()
         # A single provider; alerts raised while none is connected wait in pending_alerts.
         self.provider_lock = threading.Lock()
         self.provider = None
         self.pending_alerts = {}
+
+    def save_stock(self):
+        # Called with self.lock held. Write a temp file and rename it, so a crash never leaves half a file.
+        if self.stock_file is None:
+            return
+        tmp = self.stock_file + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.stock, f)
+            os.replace(tmp, self.stock_file)
+        except OSError as exc:
+            log("server", f"cannot save stock: {exc}")
 
     def menu_line(self):
         with self.lock:
@@ -111,6 +126,7 @@ class Shop:
                     return None, product, self.stock[product]
             for product, qty in items.items():
                 self.stock[product] -= qty
+            self.save_stock()
             order = Order(self.next_id, conn, items)
             self.next_id += 1
             conn.orders[order.id] = order
@@ -123,6 +139,7 @@ class Shop:
         with self.lock:
             for product, qty in items.items():
                 self.stock[product] += qty
+            self.save_stock()
         with self.provider_lock:
             for product in items:
                 self.pending_alerts.pop(product, None)
@@ -173,6 +190,7 @@ class Shop:
             order.state = CANCELLED
             for product, qty in order.items.items():
                 self.stock[product] += qty
+            self.save_stock()
             order.conn.orders.pop(order.id, None)
         order.cancel_event.set()
         log(order.conn.peer, f"order {order.id} cancelled while {was.lower()}, returned {order.items}")
@@ -317,6 +335,23 @@ def random_stock():
     return {p: random.randint(10, 50) for p in PRODUCTS}
 
 
+def load_stock(path):
+    # Use the saved stock if the file is there and valid, otherwise start with random stock.
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        stock = {p: data[p] for p in PRODUCTS}
+        if all(type(v) is int and v >= 0 for v in stock.values()):
+            log("server", f"stock loaded from {path}")
+            return stock
+        log("server", f"{path} has invalid values, using random stock")
+    except FileNotFoundError:
+        log("server", "no saved stock, using random stock")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log("server", f"cannot read {path} ({exc}), using random stock")
+    return random_stock()
+
+
 def main():
     parser = argparse.ArgumentParser(description="Coffee shop TCP server")
     parser.add_argument("--port", type=int, required=True)
@@ -325,7 +360,9 @@ def main():
     if args.workers < 1:
         parser.error("--workers must be at least 1")
 
-    shop = Shop(random_stock())
+    shop = Shop(load_stock(STOCK_FILE), STOCK_FILE)
+    with shop.lock:
+        shop.save_stock()
     log("server", f"stock {shop.menu_line()}")
     for n in range(1, args.workers + 1):
         threading.Thread(target=shop.worker, args=(n,), daemon=True).start()
