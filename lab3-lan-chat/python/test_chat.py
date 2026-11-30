@@ -183,6 +183,28 @@ class DiscoveryTest(ChatTestCase):
         self.assertLessEqual(elapsed, 17.0)
 
 
+class PrivateMessageTest(ChatTestCase):
+    def test_private_message_reaches_only_the_receiver(self):
+        ana = self.start("Ana")
+        ion = self.start("Ion")
+        maria = self.start("Maria")
+        self.assertTrue(ana.wait_for("* Maria joined the chat"), ana.output())
+        ana.type("/msg Ion see you at five")
+        self.assertTrue(ion.wait_for("[private] Ana: see you at five"), ion.output())
+        time.sleep(0.5)
+        self.assertEqual(ion.count("[private] Ana: see you at five"), 1)
+        self.assertEqual(maria.count("see you at five"), 0, maria.output())
+        self.assertEqual(ana.count("[private] Ana"), 0, ana.output())
+        self.assertTrue(ana.wait_for("[private to Ion] see you at five"))
+        self.assertNotIn(" pm ", self.read_log("Maria"))
+        self.assertEqual(len(re.findall(r" RECV \S+ pm ", self.read_log("Ion"))), 1)
+
+    def test_unknown_name_gives_local_error(self):
+        ana = self.start("Ana")
+        ana.type("/msg Nobody hi")
+        self.assertTrue(ana.wait_for("Nobody is not online"), ana.output())
+
+
 class RobustnessTest(ChatTestCase):
     def bad_datagrams(self):
         base = {"v": 1, "type": "msg", "id": "a" * 32, "name": "Evil", "port": 5000, "text": "hi"}

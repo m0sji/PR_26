@@ -33,6 +33,7 @@ TYPE_FIELDS = {
     "heartbeat": {},
     "bye": {},
     "msg": {"text": str},
+    "pm": {"to": str, "text": str},
 }
 
 
@@ -80,8 +81,10 @@ def find_problem(msg):
     for field, field_type in TYPE_FIELDS[kind].items():
         if not isinstance(msg.get(field), field_type):
             return "missing or bad " + field
-    if kind == "msg" and not 1 <= len(msg["text"]) <= MAX_TEXT_CHARS:
+    if kind in ("msg", "pm") and not 1 <= len(msg["text"]) <= MAX_TEXT_CHARS:
         return "bad text length"
+    if kind == "pm" and not is_valid_name(msg["to"]):
+        return "bad to"
     return None
 
 
@@ -256,6 +259,13 @@ class Chat:
         self.show_general(msg)
         return None
 
+    def on_pm(self, msg, ip):
+        if msg["to"] != self.name:
+            return "not for me"
+        self.touch_peer(msg, ip)
+        self.say(f"[private] {msg['name']}: {msg['text']}")
+        return None
+
     def touch_peer(self, msg, ip):
         name = msg["name"]
         if name == self.name:
@@ -352,7 +362,27 @@ class Chat:
         self.send(self.group_sock, data, (self.group, self.port), "msg")
 
     def cmd_help(self, rest):
-        self.say("* Commands: /users, /quit. Any other line goes to the general channel.")
+        self.say("* Commands: /users, /msg NAME TEXT, /quit. Any other line goes to the general channel.")
+        return True
+
+    def cmd_msg(self, rest):
+        name, _, text = rest.partition(" ")
+        text = text.strip()
+        if not name or not text:
+            self.say("* Usage: /msg NAME TEXT")
+            return True
+        if self.text_too_long(text):
+            return True
+        with self.peers_lock:
+            peer = self.peers.get(name)
+        if peer is None:
+            self.say(f"* {name} is not online. Type /users")
+            return True
+        data = self.build("pm", to=name, text=text)
+        if self.datagram_too_big(data):
+            return True
+        self.send(self.direct_sock, data, (peer.ip, peer.port), "pm")
+        self.say(f"[private to {name}] {text}")
         return True
 
     def cmd_users(self, rest):
@@ -375,6 +405,7 @@ class Chat:
 COMMANDS = {
     "/help": Chat.cmd_help,
     "/users": Chat.cmd_users,
+    "/msg": Chat.cmd_msg,
     "/quit": Chat.cmd_quit,
 }
 
