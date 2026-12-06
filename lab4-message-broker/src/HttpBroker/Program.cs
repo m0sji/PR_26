@@ -1,3 +1,4 @@
+using System.Net;
 using HttpBroker;
 using MessageBroker.Core;
 
@@ -15,7 +16,16 @@ if (Startup.TryNewToken(args, tokensPath))
 
 using BrokerState state = new BrokerState(dataDirectory, tokensPath, LogDirectory);
 HttpBrokerServer server = new HttpBrokerServer(port, state);
-server.Start();
+try
+{
+    server.Start();
+}
+catch (HttpListenerException e)
+{
+    Console.Error.WriteLine($"cannot listen on port {port}: {e.Message}");
+    Console.Error.WriteLine("is another broker running? on Windows, see README.md, \"On Windows\"");
+    return;
+}
 Startup.PrintStart("HTTP", port, state);
 
 TaskCompletionSource stopped = new TaskCompletionSource();
