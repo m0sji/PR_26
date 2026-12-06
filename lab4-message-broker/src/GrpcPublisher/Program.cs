@@ -8,10 +8,16 @@ const int TimeoutSeconds = 10;
 string broker = CommandLine.Require(args, "--broker");
 string topic = CommandLine.Require(args, "--topic");
 string name = CommandLine.Require(args, "--name");
+string? token = CommandLine.Find(args, "--token");
+if (token == null)
+{
+    Console.Write("Token: ");
+    token = Console.ReadLine() ?? "";
+}
 
 using GrpcChannel channel = GrpcChannel.ForAddress(broker);
 Broker.BrokerClient client = new Broker.BrokerClient(channel);
-Metadata headers = new Metadata { { "sender", name } };
+Metadata headers = new Metadata { { "authorization", "Bearer " + token.Trim() } };
 Console.WriteLine($"publishing to {topic} at {broker} as {name}; type a line and press Enter, Ctrl+D (Ctrl+Z on Windows) to quit");
 
 string? line;

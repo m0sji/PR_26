@@ -9,7 +9,7 @@ namespace GrpcBroker;
 
 public sealed class BrokerService : Broker.BrokerBase
 {
-    private const string SenderHeader = "sender";
+    private const string AuthorizationHeader = "authorization";
 
     private readonly BrokerState _state;
     private readonly IHostApplicationLifetime _lifetime;
@@ -23,12 +23,19 @@ public sealed class BrokerService : Broker.BrokerBase
     public override Task<PublishReply> Publish(PublishRequest request, ServerCallContext context)
     {
         string client = ClientOf(context);
-        string? error = Rules.TopicError(request.Topic) ?? Rules.BodyError(request.Body);
-        if (error != null)
-            throw Fail(client, "Publish", request.Topic, StatusCode.InvalidArgument, error);
-        string sender = context.RequestHeaders.GetValue(SenderHeader) ?? "anonymous";
-        CoreMessage message = _state.Store.Publish(request.Topic, sender, request.Body);
-        _state.Log.Write($"{client} Publish {request.Topic} id={message.Id} {sender} -> OK");
+        string? topicError = Rules.TopicError(request.Topic);
+        if (topicError != null)
+            throw Fail(client, "Publish", request.Topic, StatusCode.InvalidArgument, topicError);
+        Access access = _state.Tokens.Check(context.RequestHeaders.GetValue(AuthorizationHeader), request.Topic);
+        if (access.Result is AccessResult.NoToken or AccessResult.UnknownToken)
+            throw Fail(client, "Publish", request.Topic, StatusCode.Unauthenticated, access.Error);
+        if (access.Result == AccessResult.TopicNotAllowed)
+            throw Fail(client, "Publish", request.Topic, StatusCode.PermissionDenied, access.Error);
+        string? bodyError = Rules.BodyError(request.Body);
+        if (bodyError != null)
+            throw Fail(client, "Publish", request.Topic, StatusCode.InvalidArgument, bodyError);
+        CoreMessage message = _state.Store.Publish(request.Topic, access.Name, request.Body);
+        _state.Log.Write($"{client} Publish {request.Topic} id={message.Id} {access.Name} -> OK");
         return Task.FromResult(new PublishReply { Id = message.Id, Time = Timestamp.FromDateTime(message.Time) });
     }
 
