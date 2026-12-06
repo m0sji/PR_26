@@ -2,11 +2,11 @@ namespace MessageBroker.Core;
 
 public sealed class BrokerState : IDisposable
 {
-    public BrokerState(string logDirectory)
+    public BrokerState(string dataDirectory, string logDirectory)
     {
         Log = new BrokerLog(logDirectory);
         Delivery = new Delivery(Log);
-        Store = new TopicStore(Delivery);
+        Store = new TopicStore(dataDirectory, Delivery);
     }
 
     public BrokerLog Log { get; }
