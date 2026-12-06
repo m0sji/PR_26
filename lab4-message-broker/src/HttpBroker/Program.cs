@@ -3,21 +3,20 @@ using MessageBroker.Core;
 
 const string DefaultPort = "8080";
 const string DefaultDataDirectory = "data";
+const string DefaultTokensPath = "tokens.json";
 const string LogDirectory = "logs";
 
 int port = int.Parse(CommandLine.Get(args, "--port", DefaultPort));
 string dataDirectory = CommandLine.Get(args, "--data", DefaultDataDirectory);
+string tokensPath = CommandLine.Get(args, "--tokens", DefaultTokensPath);
 
-using BrokerState state = new BrokerState(dataDirectory, LogDirectory);
+if (Startup.TryNewToken(args, tokensPath))
+    return;
+
+using BrokerState state = new BrokerState(dataDirectory, tokensPath, LogDirectory);
 HttpBrokerServer server = new HttpBrokerServer(port, state);
 server.Start();
-
-Console.WriteLine($"HTTP broker on port {port}:");
-foreach (string address in CommandLine.LocalAddresses())
-    Console.WriteLine($"  http://{address}:{port}/topics");
-Console.WriteLine($"topics in {Path.GetFullPath(dataDirectory)}:");
-foreach (TopicSize topic in state.Store.List())
-    Console.WriteLine($"  {topic.Topic}: {topic.Size} messages");
+Startup.PrintStart("HTTP", port, state);
 
 TaskCompletionSource stopped = new TaskCompletionSource();
 Console.CancelKeyPress += (sender, e) =>

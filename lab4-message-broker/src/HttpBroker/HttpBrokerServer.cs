@@ -114,6 +114,18 @@ public sealed class HttpBrokerServer
             await FailAsync(response, client, "POST", topic, 400, topicError);
             return;
         }
+        Access access = _state.Tokens.Check(request.Headers["Authorization"], topic);
+        if (access.Result is AccessResult.NoToken or AccessResult.UnknownToken)
+        {
+            response.AddHeader("WWW-Authenticate", "Bearer");
+            await FailAsync(response, client, "POST", topic, 401, access.Error);
+            return;
+        }
+        if (access.Result == AccessResult.TopicNotAllowed)
+        {
+            await FailAsync(response, client, "POST", topic, 403, access.Error);
+            return;
+        }
         string? text = await ReadBodyAsync(request);
         if (text == null)
         {
@@ -126,14 +138,14 @@ public sealed class HttpBrokerServer
             await FailAsync(response, client, "POST", topic, 400, "bad JSON: expected {\"sender\":\"...\",\"body\":\"...\"}");
             return;
         }
-        string? fieldError = Rules.SenderError(body.Sender) ?? Rules.BodyError(body.Body);
-        if (fieldError != null)
+        string? bodyError = Rules.BodyError(body.Body);
+        if (bodyError != null)
         {
-            await FailAsync(response, client, "POST", topic, 400, fieldError);
+            await FailAsync(response, client, "POST", topic, 400, bodyError);
             return;
         }
-        Message message = _state.Store.Publish(topic, body.Sender!, body.Body!);
-        _state.Log.Write($"{client} POST {topic} id={message.Id} -> 202");
+        Message message = _state.Store.Publish(topic, access.Name, body.Body!);
+        _state.Log.Write($"{client} POST {topic} id={message.Id} {access.Name} -> 202");
         await SendJsonAsync(response, 202, message);
     }
 
